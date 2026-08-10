@@ -2458,8 +2458,8 @@ def _pack_parts_for_asset(path, target_root=None):
 def organise_disk_plan(target_root="D:\\Hangar", limit=500, include_sizes=True, review_only=False):
     """Read-only plan for a clean physical disk layout.
 
-    Proposes Models/Category/Author/Subfolder/PackName targets from the current
-    index. No files or folders are created here.
+    Proposes Models/Category/Author/PackName targets from the current index. No
+    files or folders are created here.
     """
     target_root = os.path.normpath(target_root or "D:\\Hangar")
     with connect() as conn:
@@ -2523,7 +2523,6 @@ def organise_disk_plan(target_root="D:\\Hangar", limit=500, include_sizes=True, 
         disk_size = (_folder_size(p["source"], size_cache) or p["size"]) if include_sizes else int(p["size"] or 0)
         target = os.path.join(
             target_root, "Models", _clean_path_part(_PHYSICAL_CATEGORY_NAMES.get(p["category"], p["category"])),
-            *([_clean_path_part(p["subcategory"])] if p.get("subcategory") else []),
             _clean_path_part(p["author"]), _clean_path_part(p["pack"]),
         )
         status = "move"
