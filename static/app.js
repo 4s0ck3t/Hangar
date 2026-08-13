@@ -1519,6 +1519,16 @@ async function refresh() {
   else if (f.author) renderGroupedByFolder(data.assets, "", { parentOnly: true });
   else if (grouped) renderGroupedGrid(data.assets, f.kind, data.total);
   else renderGrid(data.assets, data.total);
+  // Grouped/special views cap at 2000 rows; say so instead of silently showing
+  // a subset of a bigger total. Skip the virtualized flat view (_vAssets set):
+  // it owns the grid's children and repaints them on scroll.
+  if (!_vAssets.length && data.assets.length < (data.total || 0)) {
+    const note = document.createElement("div");
+    note.className = "grid-trunc-note";
+    note.textContent = `Showing the first ${data.assets.length.toLocaleString()} of ` +
+      `${(data.total || 0).toLocaleString()} assets — narrow the filter or search to see the rest.`;
+    $("#grid").appendChild(note);
+  }
   // Hide breadcrumbs when not in a folder-filtered view. Folder renderers own
   // the breadcrumb contents; don't hide the bar right after they create it.
   if (!folderGrouped) {
@@ -2105,20 +2115,33 @@ function applyOrganiseResultToPlan(plan, result) {
 function startOrganiseCleanupPolling(plan) {
   _organisePlanData = plan || _organisePlanData;
   if (_organiseCleanupPoll) clearInterval(_organiseCleanupPoll);
+  let cleanupPollFails = 0;
   _organiseCleanupPoll = setInterval(async () => {
-    let st; try { st = await api("organise/cleanup-status"); } catch (_) { return; }
-    if (!st || !st.ok) return;
+    let st; try { st = await api("organise/cleanup-status"); } catch (_) { st = null; }
+    if (!st || !st.ok) {
+      // Stop after repeated failures — otherwise a dead server leaves this
+      // interval spinning forever with the Tasks pill stuck on "running".
+      if (++cleanupPollFails >= 5) {
+        clearInterval(_organiseCleanupPoll); _organiseCleanupPoll = null;
+        Tasks.done("organise-cleanup");
+        toast("Lost contact with the cleanup job — reopen Organise disk to check it.", "error");
+      }
+      return;
+    }
+    cleanupPollFails = 0;
     state.organiseCleanupProgress = st;
     if (st.running) {
       Tasks.set("organise-cleanup", organiseCleanupTaskSpec(st));
-      renderOrganisePlan(_organisePlanData || {});
+      // Only repaint if the organise view is still on screen — this poller
+      // outlives navigation, and renderOrganisePlan wipes the whole grid.
+      if (state.filter.organiseDisk) renderOrganisePlan(_organisePlanData || {});
       return;
     }
     clearInterval(_organiseCleanupPoll); _organiseCleanupPoll = null;
     Tasks.done("organise-cleanup");
     state.organiseCleanupProgress = null;
     if (st.error) {
-      renderOrganisePlan(_organisePlanData || {});
+      if (state.filter.organiseDisk) renderOrganisePlan(_organisePlanData || {});
       toast(`Cleanup failed: ${st.error}`, "error");
       return;
     }
@@ -2134,27 +2157,36 @@ function startOrganiseCleanupPolling(plan) {
       toast(msg, (st.result.failed || st.result.skipped) ? "error" : "success");
       return;
     }
-    renderOrganisePlan(_organisePlanData || {});
+    if (state.filter.organiseDisk) renderOrganisePlan(_organisePlanData || {});
   }, 1000);
 }
 
 function startOrganisePolling(plan) {
   _organisePlanData = plan || _organisePlanData;
   if (_organisePoll) clearInterval(_organisePoll);
+  let organisePollFails = 0;
   _organisePoll = setInterval(async () => {
-    let st; try { st = await api("organise/status"); } catch (_) { return; }
-    if (!st || !st.ok) return;
+    let st; try { st = await api("organise/status"); } catch (_) { st = null; }
+    if (!st || !st.ok) {
+      if (++organisePollFails >= 5) {
+        clearInterval(_organisePoll); _organisePoll = null;
+        Tasks.done("organise");
+        toast("Lost contact with the organise job — reopen Organise disk to check it.", "error");
+      }
+      return;
+    }
+    organisePollFails = 0;
     state.organiseProgress = st;
     if (st.running) {
       Tasks.set("organise", organiseTaskSpec(st));
-      renderOrganisePlan(_organisePlanData || {});
+      if (state.filter.organiseDisk) renderOrganisePlan(_organisePlanData || {});
       return;
     }
     clearInterval(_organisePoll); _organisePoll = null;
     Tasks.done("organise");
     if (st.error) {
       state.organiseProgress = null;
-      renderOrganisePlan(_organisePlanData || {});
+      if (state.filter.organiseDisk) renderOrganisePlan(_organisePlanData || {});
       toast(`Organise failed: ${st.error}`, "error");
       return;
     }
@@ -2167,7 +2199,7 @@ function startOrganisePolling(plan) {
       return;
     }
     state.organiseProgress = null;
-    renderOrganisePlan(_organisePlanData || {});
+    if (state.filter.organiseDisk) renderOrganisePlan(_organisePlanData || {});
   }, 1000);
 }
 
@@ -2776,6 +2808,22 @@ function escAttr(s) {
   return (s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/'/g, "&#39;");
 }
 
+// Shared lazy loader for card thumbnails: each card registers a _loadThumb
+// callback and the observer fires it (once) as the card nears the viewport,
+// with a generous margin so scrolling never waits on a request. Registered
+// targets are weakly held per spec, so discarded cards don't leak.
+const _thumbObserver = ("IntersectionObserver" in window)
+  ? new IntersectionObserver((entries) => {
+      for (const en of entries) {
+        if (!en.isIntersecting) continue;
+        _thumbObserver.unobserve(en.target);
+        const load = en.target._loadThumb;
+        if (load) { delete en.target._loadThumb; load(); }
+      }
+    }, { rootMargin: "600px" })
+  : null;
+
+
 function buildCard(a, i) {
   const card = document.createElement("div");
   card.className = "card" + (a.favorite ? " is-fav" : "")
@@ -2876,6 +2924,9 @@ function buildCard(a, i) {
   const tile = card.querySelector(".badge-tile");
   const img = new Image();
   img.onload = () => { tile.replaceWith(img); };
+  // Thumbnails load lazily via _thumbObserver (grouped views build every card
+  // up front, and an eager .src here fired thousands of concurrent requests
+  // the moment a big library rendered).
   // One delayed retry with a cache-buster: a request that raced the warm pass,
   // or a truncated JPEG an older build let the browser cache, heals itself
   // instead of leaving the tile image-less until the next rebake. Genuinely
@@ -2890,11 +2941,16 @@ function buildCard(a, i) {
       img.src = u + (u.includes("?") ? "&" : "?") + "r=" + Date.now();
     }, 1200);
   };
-  img.src = thumbUrl(a.id);
   img.alt = a.name;
   // Without this the browser drags the thumbnail picture itself instead of the
   // card, so the card's dragstart payload never reaches a category drop target.
   img.draggable = false;
+  if (_thumbObserver) {
+    card._loadThumb = () => { img.src = thumbUrl(a.id); };
+    _thumbObserver.observe(card);
+  } else {
+    img.src = thumbUrl(a.id);
+  }
   // Ctrl/Cmd-click toggles selection; Shift-click extends to a range;
   // once a selection is active a plain click keeps building it.
   // Otherwise a click opens the detail drawer.
@@ -4283,6 +4339,9 @@ async function openDrawer(id, idx) {
   const a = await api(`assets/${id}`);
   if (a && a.id != null) thumbMtime[a.id] = a.mtime;
   const st = await api("state");
+  // A faster click on another card may have re-entered openDrawer while we
+  // awaited — don't paint this (now stale) asset over the newer one's drawer.
+  if (drawerAssetId !== id) return;
   allTags = st.tags;
   allCategories = st.categories || [];
   const blenderReady = st.blender_render;
@@ -4836,14 +4895,37 @@ function startScanPolling(warmOnly = false) {
   pollScan();
 }
 
+let _scanPollFails = 0;
+let _scanLastStateLoad = 0;
+let _lastWarmPaint = -1;
+
 async function pollScan() {
-  const s = await api("scan/status");
+  let s;
+  try {
+    s = await api("scan/status");
+    _scanPollFails = 0;
+  } catch (_) {
+    // Transient server hiccups just retry; a dead server must not leave this
+    // 350ms interval throwing forever with the scan pill stuck on "running".
+    if (++_scanPollFails >= 8) {
+      clearInterval(state.scanTimer); state.scanTimer = null;
+      Tasks.done("scan");
+      $("#rescanBtn").disabled = false;
+      toast("Lost contact with the server during the scan.", "error");
+    }
+    return;
+  }
   const warm = s.warm || {};
   if (s.running) {
     Tasks.set("scan", { label: `Indexing ${s.library || "library"}`,
                         detail: `${s.scanned.toLocaleString()}/${s.total.toLocaleString()} files`,
                         pct: s.pct });
-    await loadState();
+    // The sidebar (kinds/categories/authors/libraries) is rebuilt from scratch
+    // by loadState — every 2s is plenty; every 350ms tick made scans janky.
+    if (Date.now() - _scanLastStateLoad > 2000) {
+      _scanLastStateLoad = Date.now();
+      await loadState();
+    }
   } else if (warm.running) {
     // Indexing is done; previews are now pre-baking in the background. Keep the
     // bar up so the user sees thumbnails filling in rather than a frozen grid.
@@ -4855,7 +4937,13 @@ async function pollScan() {
     Tasks.set("scan", { label: "Generating missing previews", done: warm.done,
                         total: warm.total, pct: warm.pct, file: warm.current });
     // Periodically repaint so freshly-baked thumbnails replace badge tiles.
-    if (warm.done % 40 === 0) refresh();
+    // Guard on the counter having *moved*: a slow bake keeps warm.done sitting
+    // on a multiple of 40 across many 350ms ticks, which used to re-fire a
+    // full grid refetch+rebuild several times a second.
+    if (warm.done !== _lastWarmPaint && warm.done % 40 === 0) {
+      _lastWarmPaint = warm.done;
+      refresh();
+    }
   } else {
     clearInterval(state.scanTimer); state.scanTimer = null;
     Tasks.done("scan");

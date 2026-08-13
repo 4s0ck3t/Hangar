@@ -11,7 +11,7 @@ network setup or ports are needed — just two local apps sharing one file.
 bl_info = {
     "name": "Hangar Bridge",
     "author": "Hangar",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar (N) > Hangar",
     "description": "Receive assets, materials and HDRIs sent from the Hangar asset manager.",
@@ -228,17 +228,32 @@ def _poll():
         return None
     try:
         if QUEUE_PATH.exists():
-            with open(QUEUE_PATH, "r", encoding="utf-8") as fh:
-                fh.seek(_state["offset"])
-                for line in fh:
-                    line = line.strip()
-                    if line:
-                        try:
-                            entry = json.loads(line)
-                            _dispatch(entry)
-                        except Exception as e:
-                            print(f"[Hangar] Bad queue entry: {e}")
-                _state["offset"] = fh.tell()
+            size = QUEUE_PATH.stat().st_size
+            if size < _state["offset"]:
+                # Queue file was deleted/recreated or truncated — start over,
+                # otherwise we'd silently skip everything until it regrows.
+                _state["offset"] = 0
+            if size > _state["offset"]:
+                with open(QUEUE_PATH, "rb") as fh:
+                    fh.seek(_state["offset"])
+                    while True:
+                        pos = fh.tell()
+                        raw = fh.readline()
+                        if not raw:
+                            break
+                        if not raw.endswith(b"\n"):
+                            # Half-written append — leave it for the next poll
+                            # instead of consuming (and losing) a broken line.
+                            fh.seek(pos)
+                            break
+                        line = raw.decode("utf-8", "replace").strip()
+                        if line:
+                            try:
+                                entry = json.loads(line)
+                                _dispatch(entry)
+                            except Exception as e:
+                                print(f"[Hangar] Bad queue entry: {e}")
+                        _state["offset"] = fh.tell()
     except Exception as e:
         print(f"[Hangar] Poll error: {e}")
     return POLL_SECONDS
@@ -256,7 +271,10 @@ class HANGAR_OT_connect(bpy.types.Operator):
         # Skip anything already in the queue so we don't re-import history.
         _state["offset"] = QUEUE_PATH.stat().st_size if QUEUE_PATH.exists() else 0
         _state["running"] = True
-        bpy.app.timers.register(_poll, first_interval=POLL_SECONDS)
+        # persistent=True keeps the watcher alive across File > Open — without
+        # it Blender drops the timer on any file load while the panel still
+        # says "Connected", and every send after that is silently swallowed.
+        bpy.app.timers.register(_poll, first_interval=POLL_SECONDS, persistent=True)
         self.report({"INFO"}, "Hangar connected")
         return {"FINISHED"}
 

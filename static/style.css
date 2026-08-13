@@ -1556,3 +1556,11 @@ button, input, select { font-family: inherit; color: inherit; }
 }
 .health-summary li { color: var(--mute); }
 .health-summary li b { color: var(--ink); }
+
+/* Truncation notice appended after grouped views capped at their row limit. */
+.grid-trunc-note {
+  grid-column: 1 / -1;
+  margin: 14px 0 4px; padding: 10px 14px; border-radius: var(--radius);
+  background: var(--panel); border: 1px dashed var(--line);
+  color: var(--mute); font-size: 13px; text-align: center;
+}

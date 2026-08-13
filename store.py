@@ -229,11 +229,24 @@ def connect():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # Scan batches, the warm pass, the meta indexer, regen workers and Flask
+    # request threads all write on their own connections; without a generous
+    # busy timeout a held write transaction surfaces to users as a raw
+    # "database is locked" 500 instead of a short wait.
+    conn.execute("PRAGMA busy_timeout = 15000")
     return conn
 
 
 def init_db():
     with connect() as conn:
+        # WAL lets readers and writers coexist instead of blocking each other
+        # (sticky — recorded in the DB file, so once per DB is enough). It can
+        # fail on filesystems without shared-memory support (some network
+        # mounts of HANGAR_HOME); the rollback journal still works there.
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError:
+            pass
         conn.executescript(SCHEMA)
         # Migrate older DBs that predate newer columns (ALTER is idempotent here
         # because we guard on the live column set).
@@ -632,8 +645,8 @@ def list_libraries():
             # share down, moved, or no permission all read as unavailable.)
             d["available"] = os.path.isdir(d["path"])
             d["asset_count"] = conn.execute(
-                "SELECT COUNT(*) c FROM assets WHERE path LIKE ?",
-                (d["path"].rstrip("/\\") + os.sep + "%",)).fetchone()["c"]
+                "SELECT COUNT(*) c FROM assets WHERE path LIKE ? ESCAPE '!'",
+                (_path_like(d["path"]),)).fetchone()["c"]
             libs.append(d)
     return libs
 
@@ -699,14 +712,13 @@ def mark_missing(seen_ids, library_path, exclude_roots=None):
         for p in (exclude_roots or [])
         if p
     ]
-    if prefix.endswith(os.sep):
-        pattern = prefix + "%"
-    else:
-        pattern = prefix + os.sep + "%"
     with connect() as conn:
+        # _path_like escapes % and _ in the prefix — a library named e.g.
+        # "3D_Assets" must not wildcard-match a sibling "3D-Assets", or this
+        # pass would flag the sibling's freshly-scanned assets as missing.
         rows = conn.execute(
-            "SELECT id, path FROM assets WHERE path LIKE ?",
-            (pattern,),
+            "SELECT id, path FROM assets WHERE path LIKE ? ESCAPE '!'",
+            (_path_like(prefix),),
         ).fetchall()
         for r in rows:
             path_key = os.path.normcase(os.path.normpath(r["path"]))

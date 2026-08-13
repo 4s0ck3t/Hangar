@@ -26,7 +26,7 @@ import store
 import scanner
 import thumbs
 
-__version__ = "0.15.88"
+__version__ = "0.15.89"
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("HANGAR_PORT", "7575"))
@@ -76,6 +76,37 @@ store.init_db()
 _orphans = store.purge_orphan_assets()
 if _orphans:
     print(f"[Hangar] removed {_orphans} indexed assets no library folder covers")
+
+# ---- request-origin guard --------------------------------------------------
+# The API can move/delete real files, so a drive-by webpage must never reach
+# it. Even on a 127.0.0.1 bind two browser-side attacks get through: DNS
+# rebinding (foreign Host header) and CSRF (a foreign page's fetch() carries
+# its own Origin header). Reject both before any handler runs. Non-browser
+# clients (farm worker, curl) send no Origin and pass on the Host check alone;
+# /api/farm/* is exempt when FARM_TOKEN is set — remote workers may arrive via
+# tunnels with a different Host, and those handlers verify the token instead.
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+
+
+def _netloc_hostname(netloc):
+    if netloc.startswith("["):  # [::1]:7575
+        return netloc.partition("]")[0].lstrip("[")
+    return netloc.partition(":")[0].lower()
+
+
+@app.before_request
+def _reject_foreign_requests():
+    if request.path.startswith("/api/farm/") and FARM_TOKEN:
+        return None
+    if _netloc_hostname(request.host or "") not in _LOCAL_HOSTNAMES:
+        return jsonify({"ok": False, "error": "Forbidden: unexpected Host header."}), 403
+    origin = request.headers.get("Origin")
+    if origin:
+        from urllib.parse import urlsplit
+        if _netloc_hostname(urlsplit(origin).netloc) not in _LOCAL_HOSTNAMES:
+            return jsonify({"ok": False, "error": "Forbidden: cross-origin request."}), 403
+    return None
+
 
 # ---- background scan state ------------------------------------------------
 SCAN = {"running": False, "scanned": 0, "total": 0,
@@ -3698,6 +3729,12 @@ def update_download():
     mode = data.get("mode") if data.get("mode") in ("delta", "full") else "full"
     if not url:
         return jsonify({"ok": False, "error": "No download URL provided."}), 200
+    # Only ever download release assets of this repo — the URL arrives from the
+    # client, and extracting an attacker-hosted archive next to the install
+    # would hand them code execution on the next "Restart into new version".
+    if not url.startswith(f"https://github.com/{GITHUB_REPO}/releases/download/"):
+        return jsonify({"ok": False,
+                        "error": "Update URL is not a GitHub release asset for this app."}), 200
     if not _is_platform_update_asset(name, url, mode):
         msg = ("That update link was for a different operating system. "
                "Please click Check for updates again in a moment.")
