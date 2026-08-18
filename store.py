@@ -2371,6 +2371,56 @@ def _prefer_best_sources_for_duplicate_targets(items):
             item["status"] = "move" if item is best else "collision"
 
 
+def _source_is_already_in_target(source, target):
+    """True when target contains every source file with the same relative size.
+
+    Extra files in the target are fine: that means the clean folder is a
+    superset and the old source does not need a manual review decision.
+    """
+    if not source or not target:
+        return False, {"source_files": 0, "target_files": 0, "missing": 0, "extra": 0, "changed": 0}
+    if not os.path.isdir(source) or not os.path.isdir(target):
+        return False, {"source_files": 0, "target_files": 0, "missing": 0, "extra": 0, "changed": 0}
+    source_manifest = _folder_manifest(source)
+    target_manifest = _folder_manifest(target)
+    if source_manifest is None or target_manifest is None:
+        return False, {"source_files": 0, "target_files": 0, "missing": 0, "extra": 0, "changed": 0}
+    diff = _folder_manifest_diff(source_manifest, target_manifest)
+    manifest = {
+        "source_files": len(source_manifest),
+        "target_files": len(target_manifest),
+        "missing": len(diff["missing"]),
+        "extra": len(diff["extra"]),
+        "changed": len(diff["changed"]),
+        "bytes": sum(source_manifest.values()),
+    }
+    return not diff["missing"] and not diff["changed"], manifest
+
+
+def _settle_safe_organise_reviews(items):
+    """Downgrade review items that are provably already represented.
+
+    Organise Disk should only ask for a human decision when a target is missing
+    source files or has changed files. Exact duplicates and target supersets are
+    already safe to keep as the clean copy.
+    """
+    for item in items:
+        if item.get("mode") != "pack":
+            continue
+        if item.get("status") not in {"collision", "target_exists"}:
+            continue
+        ok, manifest = _source_is_already_in_target(item.get("source"), item.get("target"))
+        if not ok:
+            if manifest:
+                item["review_manifest"] = manifest
+            continue
+        item["status"] = "already_clean"
+        item["already_clean_reason"] = (
+            "target_has_extra_files" if manifest.get("extra") else "exact_duplicate"
+        )
+        item["review_manifest"] = manifest
+
+
 def _physical_file_group(asset):
     kind = asset.get("kind") or ""
     if kind == "hdri":
@@ -2636,6 +2686,7 @@ def organise_disk_plan(target_root="D:\\Hangar", limit=500, include_sizes=True, 
         })
 
     _prefer_best_sources_for_duplicate_targets(items)
+    _settle_safe_organise_reviews(items)
     summary = _recount_organise_summary(items, include_sizes)
 
     if include_sizes:
