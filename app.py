@@ -26,7 +26,7 @@ import store
 import scanner
 import thumbs
 
-__version__ = "0.15.92"
+__version__ = "0.15.93"
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("HANGAR_PORT", "7575"))
@@ -338,7 +338,7 @@ def library_previews(library_id):
         pending, current, busy = WARM_PENDING.copy(), WARM["current"], WARM["running"]
     counts, missing, targets = {}, [], []
     selected_ext = request.args.get("ext", "")
-    for a in store.iter_thumb_targets():
+    for a in store.iter_thumb_targets(include_sidecars=True):
         path = os.path.normcase(a["path"])
         if next((i for root, i in roots if path.startswith(root)), None) != library_id:
             continue

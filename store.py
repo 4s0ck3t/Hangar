@@ -980,7 +980,7 @@ def model_ext_counts():
     return {r["ext"]: r["c"] for r in rows}
 
 
-def iter_thumb_targets():
+def iter_thumb_targets(include_sidecars=False):
     """Minimal rows for background thumbnail warming: id, path, ext, kind, mtime
     for every present (non-missing) asset. HDRIs sort first so environment
     previews appear quickly; models are warmed last because Blender renders are
@@ -994,6 +994,8 @@ def iter_thumb_targets():
             "CASE ext WHEN '.hdr' THEN 0 WHEN '.exr' THEN 2 ELSE 1 END, id"
         ).fetchall()
     targets = [dict(r) for r in rows]
+    if include_sidecars:
+        return targets
     try:
         import scanner  # lazy: avoids an import cycle at module load
         targets = [
