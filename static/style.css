@@ -1564,3 +1564,9 @@ button, input, select { font-family: inherit; color: inherit; }
   background: var(--panel); border: 1px dashed var(--line);
   color: var(--mute); font-size: 13px; text-align: center;
 }
+.preview-coverage { width: min(700px, 90vw); max-height: 80vh; overflow: auto; color: var(--ink); background: var(--raised); border: 1px solid var(--line); padding: 18px; }
+.preview-coverage::backdrop { background: #0008; }
+.preview-coverage .close-coverage { float: right; }
+.preview-coverage ul { padding: 0; list-style: none; }
+.preview-coverage li button { width: 100%; text-align: left; overflow-wrap: anywhere; }
+.preview-coverage button, .preview-coverage select, .library-list .lib-item > button:not(.lib-remove) { background: var(--raised); border: 1px solid var(--line); color: var(--ink); cursor: pointer; }

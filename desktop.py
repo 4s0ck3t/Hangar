@@ -696,6 +696,23 @@ def _kill_stale_instances():
 
 
 def main():
+    if "--preview-test" in sys.argv:
+        from PIL import Image
+        import thumbs
+        for filename in sys.argv[sys.argv.index("--preview-test") + 1:]:
+            path = os.path.abspath(filename)
+            asset = dict(path=path, ext=os.path.splitext(path)[1], kind="hdri",
+                         mtime=os.path.getmtime(path))
+            with Image.open(thumbs.get_or_make(asset)) as image:
+                image.load()
+                if image.format != "JPEG" or image.size != (32, 16):
+                    raise ValueError("Unexpected preview for " + path)
+                left, right = image.getpixel((4, 8)), image.getpixel((27, 8))
+                if max(right) - max(left) < 30:
+                    raise ValueError("Missing image contrast for " + path)
+                if filename.endswith("rgb.exr") and right[0] < right[2] + 40:
+                    raise ValueError("Incorrect EXR colour channels")
+        return
     if "--selftest" in sys.argv:
         sys.exit(_selftest())
     # Render-farm worker mode: no window, just claim/render/return against a

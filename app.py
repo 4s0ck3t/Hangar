@@ -26,7 +26,7 @@ import store
 import scanner
 import thumbs
 
-__version__ = "0.15.91"
+__version__ = "0.15.92"
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("HANGAR_PORT", "7575"))
@@ -191,9 +191,12 @@ WARM_LOCK = threading.Lock()
 WARM_GEN = 0  # bumped on each new scan so an in-flight warm pass bows out
 
 
-def _run_warm(generation):
+WARM_PENDING = set()
+
+
+def _run_warm(generation, selection=None):
     try:
-        all_targets = store.iter_thumb_targets()
+        all_targets = store.iter_thumb_targets() if selection is None else selection
     except Exception as e:
         print(f"[Hangar] warm: could not list assets: {e}")
         with WARM_LOCK:
@@ -227,7 +230,7 @@ def _run_warm(generation):
             # mtime) — don't burn another pass on it. It retries when the file
             # changes, on an explicit re-bake, or (for Blender-missing failures)
             # as soon as a Blender is available.
-            if thumbs.get_thumb_failure(asset):
+            if selection is None and thumbs.get_thumb_failure(asset):
                 known_failed += 1
                 continue
             targets.append(asset)
@@ -235,6 +238,9 @@ def _run_warm(generation):
             targets.append(asset)
     blender_ok = thumbs.blender_available()
     with WARM_LOCK:
+        if generation != WARM_GEN:
+            return
+        WARM_PENDING.update(a["id"] for a in targets)
         WARM.update(running=True, done=0, total=len(targets), rendered=0,
                     failed=0, current="", blender=blender_ok, last_error="",
                     by_ext={}, finished_at=0, known_failed=known_failed,
@@ -292,22 +298,74 @@ def _run_warm(generation):
             last_error = f"{e}  [{asset.get('path', '?')}]"
             print(f"[Hangar] warm error on {asset.get('path', '?')}: {e}")
         with WARM_LOCK:
+            if generation != WARM_GEN:
+                return
+            WARM_PENDING.discard(asset["id"])
             WARM.update(done=done, rendered=rendered, failed=failed,
                         current=asset["path"], last_error=last_error,
                         by_ext=dict(by_ext))
     with WARM_LOCK:
+        if generation != WARM_GEN:
+            return
         WARM.update(running=False, current="", last_error=last_error,
                     by_ext=dict(by_ext), finished_at=time.time())
 
 
-def _start_warm():
+def _start_warm(selection=None):
     global WARM_GEN
-    WARM_GEN += 1
     # Flip running on synchronously so a status poll fired right after a scan
     # finishes can't slip through the gap before the thread sets it.
     with WARM_LOCK:
+        if selection is not None and WARM["running"]:
+            return False
+        WARM_GEN += 1
+        generation = WARM_GEN
+        WARM_PENDING.clear()
         WARM["running"] = True
-    threading.Thread(target=_run_warm, args=(WARM_GEN,), daemon=True).start()
+    threading.Thread(target=_run_warm, args=(generation, selection), daemon=True).start()
+    return True
+
+
+@app.route("/api/libraries/<int:library_id>/previews", methods=["GET", "POST"])
+def library_previews(library_id):
+    libs = store.list_libraries()
+    library = next((lib for lib in libs if lib["id"] == library_id), None)
+    if library is None:
+        return jsonify(error="Library no longer exists"), 404
+    roots = sorted(((os.path.normcase(lib["path"]).rstrip(os.sep) + os.sep, lib["id"])
+                    for lib in libs), key=lambda pair: -len(pair[0]))
+    with WARM_LOCK:
+        pending, current, busy = WARM_PENDING.copy(), WARM["current"], WARM["running"]
+    counts, missing, targets = {}, [], []
+    selected_ext = request.args.get("ext", "")
+    for a in store.iter_thumb_targets():
+        path = os.path.normcase(a["path"])
+        if next((i for root, i in roots if path.startswith(root)), None) != library_id:
+            continue
+        ext = a["ext"]
+        group = counts.setdefault(ext, dict(total=0, ready=0, queued=0, failed=0))
+        group["total"] += 1
+        if thumbs.has_cached_thumb(a):
+            group["ready"] += 1
+            continue
+        state = "Missing"
+        if a["id"] in pending:
+            group["queued"] += 1
+            state = "Generating" if a["path"] == current else "Queued"
+        elif thumbs.get_thumb_failure(a):
+            group["failed"] += 1
+            state = "Failed"
+        if not selected_ext or ext == selected_ext:
+            missing.append(dict(id=a["id"], path=a["path"], state=state))
+            targets.append(a)
+    if request.method == "POST":
+        if not library["available"]:
+            return jsonify(error="Reconnect this library first"), 409
+        if targets and not _start_warm(targets):
+            return jsonify(error="A preview pass is already running"), 409
+        return jsonify(ok=True)
+    return jsonify(groups=counts, missing=missing, busy=busy, online=library["available"],
+                   current=next((a["path"] for a in missing if a["state"] == "Generating"), ""))
 
 
 # ---- duplicate detection ---------------------------------------------------

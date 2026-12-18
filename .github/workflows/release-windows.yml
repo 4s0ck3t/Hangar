@@ -96,6 +96,9 @@ jobs:
       # (see --exclude-module above), so it printed a guaranteed FAIL on every
       # release and diagnosed nothing the shipped exe actually uses.
 
+      - name: Verify HDR and EXR previews in the packaged executable
+        run: python tools/test_windows_previews.py dist/Hangar/Hangar.exe
+
       - name: Compute runtime signature (identifies the heavy _internal payload)
         shell: pwsh
         run: |

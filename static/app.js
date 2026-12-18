@@ -910,6 +910,10 @@ function renderLibraries(libs) {
       `<span class="dot" style="background:${dotColor}"></span>` +
       `<span class="lib-name">${esc(lib.name)}</span>` + drive + warn +
       `<button class="lib-remove" title="Stop indexing this folder (files kept on disk)">&times;</button>`;
+    const coverage = document.createElement("button");
+    coverage.textContent = "Previews";
+    coverage.onclick = e => { e.stopPropagation(); showPreviewCoverage(lib); };
+    li.insertBefore(coverage, li.querySelector(".lib-remove"));
     // Click the folder to filter the grid to everything under it.
     li.onclick = () => { resetFilter(); state.filter.folder = lib.path; refresh(); };
     li.querySelector(".lib-remove").onclick = async (e) => {
@@ -924,6 +928,56 @@ function renderLibraries(libs) {
     };
     ul.appendChild(li);
   }
+}
+
+async function showPreviewCoverage(lib) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "preview-coverage";
+  dialog.innerHTML = '<button class="close-coverage" aria-label="Close">&times;</button><h2></h2><p></p><label>File type <select></select></label> <button class="generate">Generate missing</button> <button class="reload">Refresh</button><p class="result"></p><ul></ul>';
+  document.body.appendChild(dialog);
+  dialog.querySelector("h2").textContent = lib.name + " previews";
+  dialog.querySelector(".close-coverage").onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  dialog.showModal();
+  const select = dialog.querySelector("select"), generate = dialog.querySelector(".generate");
+  const result = dialog.querySelector(".result"), list = dialog.querySelector("ul");
+  const url = () => `libraries/${lib.id}/previews?ext=${encodeURIComponent(select.value)}`;
+  async function reload() {
+    const ext = select.value;
+    generate.disabled = select.disabled = true;
+    result.textContent = "Checking previews...";
+    try {
+      const data = await api(url());
+      if (!data.groups) throw Error(data.error || "Could not read preview coverage");
+      select.replaceChildren(new Option("All formats", ""));
+      for (const key of Object.keys(data.groups).sort()) select.add(new Option(key, key));
+      select.value = ext;
+      const groups = ext ? [data.groups[ext]].filter(Boolean) : Object.values(data.groups);
+      const sum = k => groups.reduce((n, g) => n + g[k], 0);
+      dialog.querySelector("p").textContent = `${sum("total")} indexed for previews · ${sum("ready")} ready · ${sum("queued")} queued or generating · ${sum("failed")} failed`;
+      result.textContent = `${data.missing.length} missing` + (data.current ? " · Generating " + baseName(data.current) : "") + (data.online ? "" : " · Library offline");
+      list.replaceChildren();
+      for (const a of data.missing) {
+        const li = document.createElement("li"), button = document.createElement("button");
+        button.textContent = a.path + " · " + a.state;
+        button.onclick = () => { dialog.close(); openDrawer(a.id); };
+        li.append(button); list.append(li);
+      }
+      generate.disabled = !data.online || data.busy || !data.missing.length;
+    } catch (e) { result.textContent = e.message; }
+    finally { select.disabled = false; }
+  }
+  select.onchange = dialog.querySelector(".reload").onclick = reload;
+  generate.onclick = async () => {
+    generate.disabled = true;
+    try {
+      const r = await post(url(), {});
+      if (!r.ok) throw Error(r.error || "Could not start preview generation");
+      startScanPolling(true);
+      await reload();
+    } catch (e) { result.textContent = e.message; }
+  };
+  await reload();
 }
 
 let _facetKindCache = {};  // kind → { subtypes, resolutions }, invalidated on filter reset
